@@ -1,0 +1,117 @@
+spring:
+  application:
+    name: obs-acquiring-service
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${ACQUIRING_DB_URL}
+    username: ${ACQUIRING_DB_USERNAME}
+    password: ${ACQUIRING_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+      accept-float-as-int: false
+      fail-on-null-for-primitives: true
+  flyway:
+    schemas: acquiring
+    default-schema: acquiring
+  kafka:
+    bootstrap-servers: ${ACQUIRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    properties:
+      ssl.protocol: TLSv1.3
+      ssl.enabled.protocols: TLSv1.3
+      security.protocol: ${ACQUIRING_KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+    consumer:
+      group-id: ${ACQUIRING_CONSUMER_GROUP:obs-acquiring-postings-v1}
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      isolation-level: read_committed
+      max-poll-records: 200
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer
+  grpc:
+    server:
+      port: ${ACQUIRING_GRPC_PORT:9108}
+      max-inbound-message-size: 4MB
+      reflection:
+        enabled: false
+      ssl:
+        enabled: true
+        bundle: grpc-server
+        client-auth: REQUIRE
+  ssl:
+    bundle:
+      pem:
+        grpc-server:
+          options:
+            enabled-protocols: TLSv1.3
+          reload-on-update: true
+          keystore:
+            certificate: ${ACQUIRING_TLS_CERTIFICATE}
+            private-key: ${ACQUIRING_TLS_PRIVATE_KEY}
+          truststore:
+            certificate: ${ACQUIRING_TLS_CA}
+server:
+  port: ${ACQUIRING_HTTP_PORT:8108}
+  shutdown: graceful
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,db
+acquiring:
+  grpc:
+    bank-connectors: ${ACQUIRING_BANK_CONNECTORS:}
+    backoffice: ${ACQUIRING_BACKOFFICE:}
+  dependencies:
+    auth: ${ACQUIRING_AUTH_ADDRESS}
+    access: ${ACQUIRING_ACCESS_ADDRESS}
+    account: ${ACQUIRING_ACCOUNT_ADDRESS}
+    esign: ${ACQUIRING_ESIGN_ADDRESS}
+    certificate: ${ACQUIRING_DEPENDENCY_TLS_CERTIFICATE}
+    private-key: ${ACQUIRING_DEPENDENCY_TLS_PRIVATE_KEY}
+    ca: ${ACQUIRING_DEPENDENCY_TLS_CA}
+    # eSign requires different identities for registering documents and for reading evidence.
+    evidence-certificate: ${ACQUIRING_EVIDENCE_TLS_CERTIFICATE}
+    evidence-private-key: ${ACQUIRING_EVIDENCE_TLS_PRIVATE_KEY}
+    deadline-ms: ${ACQUIRING_DEPENDENCY_DEADLINE_MS:3000}
+  # Without an address online payments cannot be opened and signed refunds wait in the queue.
+  bank:
+    address: ${ACQUIRING_BANK_ADDRESS:}
+    certificate: ${ACQUIRING_BANK_TLS_CERTIFICATE:}
+    private-key: ${ACQUIRING_BANK_TLS_PRIVATE_KEY:}
+    ca: ${ACQUIRING_BANK_TLS_CA:}
+    deadline-ms: ${ACQUIRING_BANK_DEADLINE_MS:10000}
+  settings:
+    signing-time: ${ACQUIRING_SIGNING_TIME:PT23H}
+    dispatch-attempts: ${ACQUIRING_DISPATCH_ATTEMPTS:8}
+    dispatch-retry: ${ACQUIRING_DISPATCH_RETRY:PT5S}
+    notify-attempts: ${ACQUIRING_NOTIFY_ATTEMPTS:20}
+  dispatch:
+    enabled: ${ACQUIRING_DISPATCH_ENABLED:true}
+    interval: ${ACQUIRING_DISPATCH_INTERVAL:PT1S}
+  # Encrypts the secrets that sign notifications to shops: 32 random bytes in Base64.
+  secret-key: ${ACQUIRING_SECRET_KEY}
+  callbacks:
+    # Only for a local test receiver; refused outside dev and test.
+    allow-private-addresses: ${ACQUIRING_CALLBACKS_ALLOW_PRIVATE:false}
+  operations:
+    enabled: ${ACQUIRING_OPERATIONS_ENABLED:true}
+    topic: ${ACQUIRING_OPERATIONS_TOPIC:obs.payment.account-operations.v1}
+  test-signing:
+    enabled: ${ACQUIRING_TEST_SIGNING_ENABLED:false}
+obs:
+  audit:
+    relay-enabled: ${ACQUIRING_AUDIT_RELAY_ENABLED:true}
