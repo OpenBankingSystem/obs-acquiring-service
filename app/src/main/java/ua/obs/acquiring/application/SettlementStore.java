@@ -8,7 +8,7 @@ import ua.obs.acquiring.domain.Settlement;
 
 /** Must be called inside a transaction. */
 public interface SettlementStore {
-    record Stored(long version, String fingerprint) { }
+    record Stored(UUID merchantId, long version, String fingerprint) { }
     record Posting(UUID accountId, UUID clientId, String bankOperationId, long amountMinor, String currency, LocalDate bookingDate) { }
     /** Item as it is shown; unknown means that no such payment or refund was ever reported here. */
     record ItemView(Settlement.ItemType type, String reference, UUID subjectId, long amountMinor, long feeMinor, boolean unknown) { }

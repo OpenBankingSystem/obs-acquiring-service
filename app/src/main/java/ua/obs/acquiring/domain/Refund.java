@@ -27,17 +27,27 @@ public record Refund(UUID id, UUID paymentId, UUID clientId, UUID createdBy, lon
         return next(RefundState.SENDING, null, null, now);
     }
     public Refund requeue(Instant now) { require(RefundState.SENDING); return next(RefundState.QUEUED, null, null, now); }
-    public Refund accepted(String bankId, Instant now) { require(RefundState.SENDING); return next(RefundState.IN_BANK, bankId, null, now); }
-    public Refund fail(String code, Instant now) { require(RefundState.SENDING); return next(RefundState.FAILED, null, code, now); }
+    public Refund accepted(String bankId, Instant now) { requireWithBank(); return next(RefundState.IN_BANK, bankId, null, now); }
+    /** The answer to a submission was lost and the bank itself reported the refund. */
+    public Refund acceptedLate(String bankId, Instant now) {
+        if (state != RefundState.QUEUED && !retryable()) requireWithBank();
+        return next(RefundState.IN_BANK, bankId, null, now);
+    }
+    /** The money may be on its way, so the refund is neither failed nor sent again until the bank answers. */
+    public Refund unknown(Instant now) { require(RefundState.SENDING); return next(RefundState.OUTCOME_UNKNOWN, null, null, now); }
+    public Refund fail(String code, Instant now) { requireWithBank(); return next(RefundState.FAILED, null, code, now); }
     public Refund executed(Instant now) { require(RefundState.IN_BANK); return next(RefundState.EXECUTED, processingRefundId, null, now); }
     public Refund rejected(String code, Instant now) { require(RefundState.IN_BANK); return next(RefundState.REJECTED, processingRefundId, code, now); }
     public Refund cancel(Instant now) {
-        if (!Set.of(RefundState.READY, RefundState.AUTHORIZED).contains(state)) throw AcquiringProblem.conflict("INVALID_REFUND_STATE");
+        if (!Set.of(RefundState.READY, RefundState.AUTHORIZED).contains(state) && !unsent()) throw AcquiringProblem.conflict("INVALID_REFUND_STATE");
         return next(RefundState.CANCELLED, null, null, now);
     }
     public SignedDocument document() { return new SignedDocument(SignedDocument.REFUND, id, clientId, revision, content, hash, signing); }
-    /** Only an unknown outcome may be sent again; the processing deduplicates by the refund ID. */
-    public boolean retryable() { return state == RefundState.FAILED && ATTEMPTS_EXHAUSTED.equals(failureCode); }
+    /** With an unknown outcome a repeat first asks the bank again; after exhausted attempts the bank has proved that it never took the refund. */
+    public boolean retryable() { return state == RefundState.OUTCOME_UNKNOWN || unsent(); }
+    /** The bank certainly does not have it, so the company may also give it up and free the amount. */
+    private boolean unsent() { return state == RefundState.FAILED && ATTEMPTS_EXHAUSTED.equals(failureCode); }
+    private void requireWithBank() { if (state != RefundState.SENDING && state != RefundState.OUTCOME_UNKNOWN) throw AcquiringProblem.conflict("INVALID_REFUND_STATE"); }
     /** Whether the buyer has or may still get this money. */
     public boolean reserves() { return switch (state) { case REJECTED, CANCELLED -> false; case FAILED -> retryable(); default -> true; }; }
     public void require(RefundState expected) { if (state != expected) throw AcquiringProblem.conflict("INVALID_REFUND_STATE"); }

@@ -23,7 +23,7 @@ class JdbcPaymentStore implements PaymentStore {
     private static final ZoneId KYIV = ZoneId.of("Europe/Kyiv");
     private static final String PAYMENT = """
             SELECT payment_id, merchant_id, client_id, channel, order_id, fingerprint, amount_minor, currency, description, return_url, checkout_url, processing_payment_id, terminal_id, state, version, card,
-                decline_code, refunded_minor, created_at, expires_at, paid_at FROM acquiring.payments\s""";
+                decline_code, refunded_minor, created_at, expires_at, paid_at, report_fingerprint FROM acquiring.payments\s""";
     private static final String REFUND = """
             SELECT refund_id, payment_id, client_id, created_by, amount_minor, currency, reason, state, revision, signed_content, content_hash, signing, processing_refund_id, failure_code, created_at, updated_at
                 FROM acquiring.refunds\s""";
@@ -36,14 +36,14 @@ class JdbcPaymentStore implements PaymentStore {
     @Override public Optional<Payment> insert(Payment p) {
         return sql.sql("""
                 INSERT INTO acquiring.payments (merchant_id, client_id, channel, order_id, fingerprint, amount_minor, currency, description, return_url, processing_payment_id, terminal_id, state, version, card, decline_code,
-                    created_at, expires_at, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?) ON CONFLICT (merchant_id, order_id) DO NOTHING RETURNING payment_id""")
+                    created_at, expires_at, paid_at, report_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?) ON CONFLICT (merchant_id, order_id) DO NOTHING RETURNING payment_id""")
                 .params(Arrays.asList(p.merchantId(), p.clientId(), p.channel().name(), p.orderId(), p.fingerprint(), p.amountMinor(), p.currency(), p.description(), p.returnUrl(), p.processingPaymentId(), p.terminalId(),
-                        p.state().name(), p.version(), write(p.card()), p.declineCode(), Timestamp.from(p.createdAt()), timestamp(p.expiresAt()), timestamp(p.paidAt())))
+                        p.state().name(), p.version(), write(p.card()), p.declineCode(), Timestamp.from(p.createdAt()), timestamp(p.expiresAt()), timestamp(p.paidAt()), p.reportFingerprint()))
                 .query(UUID.class).optional().flatMap(id -> one("WHERE payment_id = ?", id));
     }
     @Override public void update(Payment p) {
-        sql.sql("UPDATE acquiring.payments SET checkout_url = ?, processing_payment_id = ?, terminal_id = ?, state = ?, version = ?, card = ?::jsonb, decline_code = ?, refunded_minor = ?, paid_at = ? WHERE payment_id = ?")
-                .params(Arrays.asList(p.checkoutUrl(), p.processingPaymentId(), p.terminalId(), p.state().name(), p.version(), write(p.card()), p.declineCode(), p.refundedMinor(), timestamp(p.paidAt()), p.id())).update();
+        sql.sql("UPDATE acquiring.payments SET checkout_url = ?, processing_payment_id = ?, terminal_id = ?, state = ?, version = ?, card = ?::jsonb, decline_code = ?, refunded_minor = ?, paid_at = ?, report_fingerprint = ? WHERE payment_id = ?")
+                .params(Arrays.asList(p.checkoutUrl(), p.processingPaymentId(), p.terminalId(), p.state().name(), p.version(), write(p.card()), p.declineCode(), p.refundedMinor(), timestamp(p.paidAt()), p.reportFingerprint(), p.id())).update();
     }
     @Override public Optional<Payment> find(UUID clientId, UUID id) { return one("WHERE client_id = ? AND payment_id = ?", clientId, id); }
     @Override public Optional<Payment> lock(UUID id) { return one("WHERE payment_id = ? FOR UPDATE", id); }
@@ -101,7 +101,7 @@ class JdbcPaymentStore implements PaymentStore {
         var card = row.getString(16);
         return new Payment(row.getObject(1, UUID.class), row.getObject(2, UUID.class), row.getObject(3, UUID.class), Channel.valueOf(row.getString(4)), row.getString(5), row.getString(6), row.getLong(7), row.getString(8), row.getString(9),
                 row.getString(10), row.getString(11), row.getString(12), row.getString(13), PaymentState.valueOf(row.getString(14)), row.getLong(15), card == null ? null : json.readValue(card, CardDetails.class), row.getString(17), row.getLong(18),
-                row.getTimestamp(19).toInstant(), JdbcMerchantStore.instant(row, 20), JdbcMerchantStore.instant(row, 21));
+                row.getTimestamp(19).toInstant(), JdbcMerchantStore.instant(row, 20), JdbcMerchantStore.instant(row, 21), row.getString(22));
     }
     private Refund refundRow(ResultSet row, int n) throws SQLException {
         var signing = row.getString(12);

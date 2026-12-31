@@ -39,6 +39,12 @@ final class StandIns {
     static final List<SubmitRefundRequest> REFUNDS = new CopyOnWriteArrayList<>();
     static final List<OpenCheckoutRequest> CHECKOUTS = new CopyOnWriteArrayList<>();
     static volatile Function<SubmitRefundRequest, SubmitRefundResponse> refundAnswer;
+    static final List<LookupRefundRequest> LOOKUPS = new CopyOnWriteArrayList<>();
+    /** Null loses the answer. */
+    static volatile Function<LookupRefundRequest, LookupRefundResponse> lookupAnswer;
+    static LookupRefundResponse.Builder found(LookupRefundRequest request, RefundLookupStatus status) {
+        return LookupRefundResponse.newBuilder().setRefundId(request.getRefundId()).setContentHash(request.getContentHash()).setStatus(status);
+    }
     static volatile boolean processingOutage;
     static volatile Function<AuthorizationEvidence.Builder, AuthorizationEvidence.Builder> tamper;
     static volatile Instant now;
@@ -47,7 +53,8 @@ final class StandIns {
 
     static void reset() {
         for (var state : List.of(USERS, ACCOUNTS, LIMITS, SIGNING, SIGNING_KEYS)) state.clear();
-        DENIED.clear(); MATRIX.clear(); REFUNDS.clear(); CHECKOUTS.clear(); CHARGES.clear(); cardsRefusal = null; processingOutage = false; tamper = Function.identity();
+        DENIED.clear(); MATRIX.clear(); REFUNDS.clear(); LOOKUPS.clear(); CHECKOUTS.clear(); CHARGES.clear(); cardsRefusal = null; processingOutage = false; tamper = Function.identity();
+        lookupAnswer = request -> found(request, RefundLookupStatus.REFUND_LOOKUP_STATUS_NOT_ACCEPTED).build();
         refundAnswer = request -> SubmitRefundResponse.newBuilder().setAccepted(true).setProcessingRefundId("RF-" + request.getRefundId()).build();
     }
     static UUID id() {
@@ -167,6 +174,11 @@ final class StandIns {
             CHECKOUTS.add(request);
             if (processingOutage) refuse(observer, Status.UNAVAILABLE, "LOST");
             else answer(observer, OpenCheckoutResponse.newBuilder().setProcessingPaymentId("PP-" + request.getPaymentId()).setCheckoutUrl("https://pay.bank.test/" + request.getPaymentId()).build());
+        }
+        @Override public void lookupRefund(LookupRefundRequest request, StreamObserver<LookupRefundResponse> observer) {
+            LOOKUPS.add(request);
+            var response = lookupAnswer.apply(request);
+            if (response == null) refuse(observer, Status.UNAVAILABLE, "LOST"); else answer(observer, response);
         }
         @Override public void submitRefund(SubmitRefundRequest request, StreamObserver<SubmitRefundResponse> observer) {
             REFUNDS.add(request);

@@ -10,7 +10,7 @@ public record CardDetails(String maskedNumber, String scheme, String authorizati
     }
     public CardDetails {
         // A number that is not masked is refused before anything is stored or logged.
-        if (maskedNumber == null || !maskedNumber.matches("[0-9]{6}\\*{2,9}[0-9]{4}") || scheme == null || !scheme.matches("[A-Z][A-Z0-9_]{1,31}")
+        if (maskedNumber == null || !maskedNumber.matches("[0-9]{6}\\*{2,9}[0-9]{4}") || !Texts.code(scheme) || scheme.length() > 32
                 || authorizationCode != null && !authorizationCode.matches("[A-Z0-9]{1,12}") || rrn != null && !rrn.matches("[A-Z0-9]{1,12}")) throw AcquiringProblem.invalid("INVALID_CARD_DETAILS");
     }
 }

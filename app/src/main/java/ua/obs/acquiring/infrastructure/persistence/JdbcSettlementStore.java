@@ -30,7 +30,8 @@ class JdbcSettlementStore implements SettlementStore {
 
     @Override public Optional<Stored> lock(String bankSettlementId) {
         sql.sql("SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(?, 0))").param("acquiring:settlement:" + bankSettlementId).query(Integer.class).single();
-        return sql.sql("SELECT version, fingerprint FROM acquiring.settlements WHERE bank_settlement_id = ?").param(bankSettlementId).query((row, n) -> new Stored(row.getLong(1), row.getString(2))).optional();
+        return sql.sql("SELECT merchant_id, version, fingerprint FROM acquiring.settlements WHERE bank_settlement_id = ?").param(bankSettlementId)
+                .query((row, n) -> new Stored(row.getObject(1, UUID.class), row.getLong(2), row.getString(3))).optional();
     }
     @Override public void save(Settlement s, String fingerprint, List<Settlement.Item> items) {
         // The shop and its account stay those of the first report.
@@ -60,6 +61,7 @@ class JdbcSettlementStore implements SettlementStore {
                 SELECT i.type, i.reference, coalesce(p.payment_id, r.refund_id), i.amount_minor, i.fee_minor FROM acquiring.settlement_items i JOIN acquiring.settlements s ON s.settlement_id = i.settlement_id
                 LEFT JOIN acquiring.payments p ON i.type <> 'REFUND' AND p.processing_payment_id = i.reference AND p.merchant_id = s.merchant_id
                 LEFT JOIN acquiring.refunds r ON i.type = 'REFUND' AND r.processing_refund_id = i.reference AND r.client_id = s.client_id
+                    AND EXISTS (SELECT 1 FROM acquiring.payments sale WHERE sale.payment_id = r.payment_id AND sale.merchant_id = s.merchant_id)
                 WHERE i.settlement_id = ? AND i.position > ? ORDER BY i.position LIMIT ?""").params(id, after, limit)
                 .query((row, n) -> new ItemView(ItemType.valueOf(row.getString(1)), row.getString(2), row.getObject(3, UUID.class), row.getLong(4), row.getLong(5), row.getObject(3) == null)).list();
     }
@@ -67,7 +69,8 @@ class JdbcSettlementStore implements SettlementStore {
         return sql.sql("""
                 SELECT count(*) FROM acquiring.settlement_items i JOIN acquiring.settlements s ON s.settlement_id = i.settlement_id WHERE i.settlement_id = ?
                     AND NOT EXISTS (SELECT 1 FROM acquiring.payments p WHERE i.type <> 'REFUND' AND p.processing_payment_id = i.reference AND p.merchant_id = s.merchant_id)
-                    AND NOT EXISTS (SELECT 1 FROM acquiring.refunds r WHERE i.type = 'REFUND' AND r.processing_refund_id = i.reference AND r.client_id = s.client_id)""").param(id).query(Long.class).single();
+                    AND NOT EXISTS (SELECT 1 FROM acquiring.refunds r JOIN acquiring.payments sale ON sale.payment_id = r.payment_id
+                        WHERE i.type = 'REFUND' AND r.processing_refund_id = i.reference AND r.client_id = s.client_id AND sale.merchant_id = s.merchant_id)""").param(id).query(Long.class).single();
     }
     @Override public void postings(List<Posting> postings) {
         batch.batchUpdate("""

@@ -1,3 +1,9 @@
+# Workload certificate for Kafka. KafkaTransportPolicy in obs-tls refuses a plaintext broker outside dev, test and local.
+kafka:
+  identity:
+    certificate: ${ACQUIRING_TLS_CERTIFICATE:}
+    private-key: ${ACQUIRING_TLS_PRIVATE_KEY:}
+    ca: ${ACQUIRING_TLS_CA:}
 spring:
   application:
     name: obs-acquiring-service
@@ -24,7 +30,7 @@ spring:
     properties:
       ssl.protocol: TLSv1.3
       ssl.enabled.protocols: TLSv1.3
-      security.protocol: ${ACQUIRING_KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+      security.protocol: ${ACQUIRING_KAFKA_SECURITY_PROTOCOL:${kafka.transport.default-protocol}}
     consumer:
       group-id: ${ACQUIRING_CONSUMER_GROUP:obs-acquiring-postings-v1}
       auto-offset-reset: earliest
@@ -98,6 +104,8 @@ acquiring:
     signing-time: ${ACQUIRING_SIGNING_TIME:PT23H}
     dispatch-attempts: ${ACQUIRING_DISPATCH_ATTEMPTS:8}
     dispatch-retry: ${ACQUIRING_DISPATCH_RETRY:PT5S}
+    # How often the bank is asked about a refund whose outcome is unknown.
+    reconcile-delay: ${ACQUIRING_DISPATCH_RECONCILE_DELAY:PT15M}
     notify-attempts: ${ACQUIRING_NOTIFY_ATTEMPTS:20}
   dispatch:
     enabled: ${ACQUIRING_DISPATCH_ENABLED:true}

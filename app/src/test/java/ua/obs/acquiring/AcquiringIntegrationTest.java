@@ -138,12 +138,18 @@ class AcquiringIntegrationTest {
         StandIns.ACCOUNTS.computeIfPresent(account, (key, data) -> data.toBuilder().setAccountNumber("UA903052992990004149123456789").build());
         assertThat(error(step("/merchants/" + id + "/submit", 2))).isEqualTo("409 SIGNED_CONDITIONS_CHANGED");
         StandIns.ACCOUNTS.computeIfPresent(account, (key, data) -> data.toBuilder().setAccountNumber(IBAN).build());
+        var saved = StandIns.ACCOUNTS.get(account);
+        StandIns.ACCOUNTS.put(account, saved.toBuilder().setCompanyName("ТОВ Зміна").build());
+        assertThat(error(step("/merchants/" + id + "/submit", 2))).isEqualTo("409 SIGNED_CONDITIONS_CHANGED");
+        StandIns.ACCOUNTS.put(account, saved);
         assertThat(ok(step("/merchants/" + id + "/submit", 2), 200).path("state").stringValue()).isEqualTo("SUBMITTED");
 
         var waiting = review().listMerchants(ListMerchantsRequest.newBuilder().setEmployeeId(EMPLOYEE).setState(MerchantState.MERCHANT_STATE_SUBMITTED).setPageSize(10).build());
         assertThat(waiting.getMerchantsList()).singleElement().satisfies(merchant -> { assertThat(merchant.getSettlementIban()).isEqualTo(IBAN); assertThat(merchant.getSiteUrl()).isEqualTo("https://shop.example"); });
         var approval = DecideMerchantRequest.newBuilder().setEmployeeId(EMPLOYEE).setMerchantId(id).setExpectedRevision(3).setApproval(MerchantApproval.newBuilder().setTariff(Tariff.newBuilder().setRateBasisPoints(150)).setProcessingMerchantId("M-1")).build();
         assertStatus(Status.Code.PERMISSION_DENIED, () -> AcquiringReviewServiceGrpc.newBlockingStub(channel(tls.connector)).decideMerchant(approval));
+        var noTariff = approval.toBuilder().setApproval(approval.getApproval().toBuilder().clearTariff()).build();
+        assertStatus(Status.Code.INVALID_ARGUMENT, () -> review().decideMerchant(noTariff));
         assertThat(review().decideMerchant(approval).getState()).isEqualTo(MerchantState.MERCHANT_STATE_ACTIVE);
         assertStatus(Status.Code.FAILED_PRECONDITION, () -> review().decideMerchant(approval));
 
@@ -207,9 +213,14 @@ class AcquiringIntegrationTest {
         StandIns.DENIED.add(colleague.id() + ":ACQUIRING_MANAGE");
         assertThat(error(send("colleague", "POST", "/merchants/" + shop.id() + "/keys", key(), Map.of("name", "X")))).isEqualTo("403 ACCESS_DENIED");
 
+        var beforeSuspension = online.authenticate(shop.secret());
         long revision = get("/merchants/" + shop.id()).path("revision").longValue();
         review().changeMerchantState(ChangeMerchantStateRequest.newBuilder().setEmployeeId(EMPLOYEE).setMerchantId(shop.id()).setExpectedRevision(revision).setState(MerchantState.MERCHANT_STATE_SUSPENDED).setReasonCode("SUSPICIOUS_SALES").build());
         assertThat(error(shop.pay(order("A-3", 100)))).isEqualTo("403 MERCHANT_NOT_ACTIVE");
+        assertThatThrownBy(() -> online.create(beforeSuspension,
+                new ua.obs.acquiring.domain.PaymentOrder("A-4", 100L, "UAH", "Оплата", "https://shop.example/thanks", null, null, false, null)))
+                .isInstanceOf(ua.obs.acquiring.domain.AcquiringProblem.class);
+        assertThat(StandIns.CHECKOUTS).hasSize(1);
         processing().reportPayment(paid(payment, 1, 100).build());
         assertThat(ok(shop.get(payment), 200).path("state").stringValue()).as("money already taken is still reported").isEqualTo("PAID");
         var keyId = get("/merchants/" + shop.id() + "/keys").get(0).path("id").stringValue();
@@ -238,6 +249,25 @@ class AcquiringIntegrationTest {
         later.put("customerId", "4444333322221111"); assertThat(error(shop.pay(later))).isEqualTo("400 CARD_NUMBER_NOT_ALLOWED");
         assertThat(shop.cards("DELETE", "/client-7/cards/" + card).statusCode()).isEqualTo(204);
         assertThat(error(new Shop("x", "owner").cards("GET", "/client-7/cards"))).isEqualTo("401 INVALID_MERCHANT_KEY");
+    }
+
+    @Test void aLostCheckoutReplyCanBeRecoveredAfterDeclineAndTheReportReplaysAfterLocalExpiry() throws Exception {
+        var shop = shop("M-1");
+        StandIns.processingOutage = true;
+        assertThat(error(shop.pay(order("A-1", 100)))).isEqualTo("503 PROCESSING_UNAVAILABLE");
+        var id = StandIns.CHECKOUTS.getFirst().getPaymentId();
+        var decline = paid(id, 1, 100).setState(PaymentState.PAYMENT_STATE_DECLINED).setDeclineCode("DECLINED").clearCard().build();
+        var result = processing().reportPayment(decline);
+        StandIns.processingOutage = false;
+        assertThat(ok(shop.pay(order("A-1", 100)), 200).path("checkoutUrl").stringValue()).isEqualTo("https://pay.bank.test/" + id);
+        assertThat(StandIns.CHECKOUTS).hasSize(2).allMatch(call -> call.getPaymentId().equals(id));
+        StandIns.now = NOON.plusSeconds(71 * 60);
+        assertThat(online.expire()).isOne();
+        assertThat(processing().reportPayment(decline)).isEqualTo(result);
+        assertThat(ok(shop.get(id), 200).path("state").stringValue()).isEqualTo("EXPIRED");
+        assertStatus(Status.Code.FAILED_PRECONDITION, () -> processing().reportPayment(decline.toBuilder().setOccurredAt(time(NOON.plusSeconds(1))).build()));
+        processing().reportPayment(paid(id, 2, 100).build());
+        assertThat(ok(shop.get(id), 200).path("state").stringValue()).isEqualTo("PAID");
     }
 
     @Test void aPaymentReportedAfterItsExpiryIsStillPaid() throws Exception {
@@ -275,6 +305,8 @@ class AcquiringIntegrationTest {
 
         StandIns.refundAnswer = call -> null;
         for (int i = 0; i < 3; i++) { assertThat(refunds.dispatchNext()).isTrue(); StandIns.now = StandIns.now.plusSeconds(3600); }
+        assertThat(get("/refunds/" + id).path("state").stringValue()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(refunds.dispatchNext()).as("the bank proves that it never took the refund").isTrue();
         var failed = get("/refunds/" + id);
         assertThat(failed.path("failureCode").stringValue()).isEqualTo("DISPATCH_ATTEMPTS_EXHAUSTED"); assertThat(failed.path("retryable").booleanValue()).isTrue();
         assertThat(error(post("owner", "/payments/" + payment + "/refunds", Map.of("amountMinor", 5_000, "reason", "Ще")))).as("the money may have left").isEqualTo("422 REFUND_EXCEEDS_PAYMENT");
@@ -283,6 +315,7 @@ class AcquiringIntegrationTest {
         StandIns.refundAnswer = call -> SubmitRefundResponse.newBuilder().setAccepted(true).setProcessingRefundId("RF-" + call.getRefundId()).build();
         ok(step("/refunds/" + id + "/retry", failed.path("revision").longValue()), 200);
         assertThat(refunds.dispatchNext()).isTrue(); assertThat(refunds.dispatchNext()).isFalse();
+        assertThat(StandIns.LOOKUPS).as("asked before every repeat").hasSize(4).allMatch(call -> call.getContentHash().equals(StandIns.REFUNDS.getFirst().getContentHash()));
         assertThat(StandIns.REFUNDS).hasSize(4).allMatch(call -> call.getRefundId().equals(id) && call.getSignedBody().equals(StandIns.REFUNDS.getFirst().getSignedBody()) && call.getSignaturesCount() == 2);
         processing().reportRefund(done); processing().reportRefund(done);
         assertThat(get("/payments/" + payment).path("refundedMinor").longValue()).as("a repeated report returns the money once").isEqualTo(6_000);
@@ -301,6 +334,147 @@ class AcquiringIntegrationTest {
         processing().reportPayment(paid(payment, 2, 500).setState(PaymentState.PAYMENT_STATE_REVERSED).build());
         assertThat(error(step("/refunds/" + id + "/submit", 1))).isEqualTo("409 PAYMENT_NOT_REFUNDABLE");
         assertThat(refunds.dispatchNext()).isFalse();
+    }
+
+    @Test void aReversalOrAnExternalRefundAfterQueueingStopsDispatch() throws Exception {
+        var shop = shop("M-1");
+        var first = sale(shop, "A-1", 500);
+        var firstRefund = queuedRefund(first, 500);
+        processing().reportPayment(paid(first, 2, 500).setState(PaymentState.PAYMENT_STATE_REVERSED).build());
+        assertThat(refunds.dispatchNext()).isTrue();
+        assertThat(get("/refunds/" + firstRefund).path("failureCode").stringValue()).isEqualTo("PAYMENT_NOT_REFUNDABLE");
+
+        var second = sale(shop, "A-2", 500);
+        var secondRefund = queuedRefund(second, 400);
+        processing().reportRefund(bankRefund(second, "B-1", 200));
+        assertThat(refunds.dispatchNext()).isTrue();
+        var failed = get("/refunds/" + secondRefund);
+        assertThat(failed.path("failureCode").stringValue()).isEqualTo("REFUND_EXCEEDS_PAYMENT");
+        assertThat(failed.path("retryable").booleanValue()).isFalse();
+        assertThat(StandIns.REFUNDS).isEmpty();
+        assertThat(refunds.dispatchNext()).isFalse();
+        refund(second, 300);
+    }
+
+    @Test void anUnknownRefundOutcomeKeepsItsReservationAfterAnExternalRefund() throws Exception {
+        var shop = shop("M-1"); var payment = sale(shop, "A-1", 500);
+        var id = queuedRefund(payment, 400);
+        StandIns.refundAnswer = call -> SubmitRefundResponse.newBuilder().setAccepted(true).setProcessingRefundId("RF-1").setCode("DECLINED").build();
+        assertThat(refunds.dispatchNext()).isTrue();
+        assertThat(get("/refunds/" + id).path("state").stringValue()).isEqualTo("QUEUED");
+        processing().reportRefund(bankRefund(payment, "B-1", 200));
+        var answers = List.<java.util.function.Function<LookupRefundRequest, LookupRefundResponse>>of(call -> null,
+                call -> StandIns.found(call, RefundLookupStatus.REFUND_LOOKUP_STATUS_NOT_ACCEPTED).setContentHash("0".repeat(64)).build(),
+                call -> StandIns.found(call, RefundLookupStatus.REFUND_LOOKUP_STATUS_ACCEPTED).build());
+        for (var answer : answers) {
+            StandIns.lookupAnswer = answer; StandIns.now = StandIns.now.plusSeconds(3600);
+            assertThat(refunds.dispatchNext()).isTrue();
+        }
+        assertThat(StandIns.REFUNDS).as("sent once whatever the unclear answers").hasSize(1);
+        var unknown = get("/refunds/" + id);
+        assertThat(unknown.path("state").stringValue()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(unknown.path("retryable").booleanValue()).isTrue();
+        assertThat(error(post("owner", "/payments/" + payment + "/refunds", Map.of("amountMinor", 1, "reason", "Перевірка")))).isEqualTo("422 REFUND_EXCEEDS_PAYMENT");
+        // The company may only hurry the question. Proof that the money never left ends the refund and frees the amount.
+        ok(step("/refunds/" + id + "/retry", unknown.path("revision").longValue()), 200);
+        StandIns.lookupAnswer = call -> StandIns.found(call, RefundLookupStatus.REFUND_LOOKUP_STATUS_NOT_ACCEPTED).build();
+        assertThat(refunds.dispatchNext()).isTrue(); assertThat(refunds.dispatchNext()).as("the earlier task is closed").isFalse();
+        assertThat(get("/refunds/" + id).path("failureCode").stringValue()).isEqualTo("REFUND_EXCEEDS_PAYMENT");
+        assertThat(StandIns.REFUNDS).hasSize(1);
+        refund(payment, 300);
+    }
+
+    @Test void aRefundTheBankNeverTookCanBeGivenUp() throws Exception {
+        var shop = shop("M-1"); var payment = sale(shop, "A-1", 500); StandIns.refundAnswer = call -> null;
+        var id = queuedRefund(payment, 400);
+        for (int i = 0; i < 3; i++) { assertThat(refunds.dispatchNext()).isTrue(); StandIns.now = StandIns.now.plusSeconds(3600); }
+        var unknown = get("/refunds/" + id);
+        assertThat(error(step("/refunds/" + id + "/cancel", unknown.path("revision").longValue()))).as("the money may have left").isEqualTo("409 INVALID_REFUND_STATE");
+        assertThat(refunds.dispatchNext()).isTrue();
+        ok(step("/refunds/" + id + "/cancel", get("/refunds/" + id).path("revision").longValue()), 200);
+        assertThat(get("/refunds/" + id).path("state").stringValue()).isEqualTo("CANCELLED");
+        refund(payment, 500);
+    }
+
+    @Test void aLostRefundAcceptanceIsFoundOrReportedButNeverSentAgain() throws Exception {
+        var shop = shop("M-1"); StandIns.refundAnswer = call -> null;
+        var first = queuedRefund(sale(shop, "A-1", 500), 500);
+        assertThat(refunds.dispatchNext()).isTrue(); StandIns.now = StandIns.now.plusSeconds(60);
+        StandIns.lookupAnswer = call -> StandIns.found(call, RefundLookupStatus.REFUND_LOOKUP_STATUS_ACCEPTED).setProcessingRefundId("RF-1").build();
+        assertThat(refunds.dispatchNext()).isTrue();
+        assertThat(get("/refunds/" + first).path("state").stringValue()).isEqualTo("IN_BANK");
+
+        var payment = sale(shop, "A-2", 500); var second = queuedRefund(payment, 500);
+        assertThat(refunds.dispatchNext()).isTrue();
+        var hash = StandIns.REFUNDS.getLast().getContentHash();
+        var report = bankRefund(payment, "RF-2", 500).toBuilder().setRefundId(second);
+        assertStatus(Status.Code.ABORTED, () -> processing().reportRefund(report.build()));
+        assertStatus(Status.Code.FAILED_PRECONDITION, () -> processing().reportRefund(report.clone().setContentHash("0".repeat(64)).build()));
+        processing().reportRefund(report.clone().setContentHash(hash).build()); processing().reportRefund(report.clone().setContentHash(hash).build());
+        assertThat(get("/refunds/" + second).path("state").stringValue()).isEqualTo("EXECUTED");
+        assertThat(get("/payments/" + payment).path("refundedMinor").longValue()).isEqualTo(500);
+        StandIns.now = StandIns.now.plusSeconds(3600);
+        assertThat(refunds.dispatchNext()).isFalse();
+
+        var third = queuedRefund(sale(shop, "A-3", 500), 500);
+        assertThat(refunds.dispatchNext()).isTrue(); StandIns.now = StandIns.now.plusSeconds(60);
+        StandIns.lookupAnswer = call -> StandIns.found(call, RefundLookupStatus.REFUND_LOOKUP_STATUS_REJECTED).setCode("CARD_CLOSED").build();
+        assertThat(refunds.dispatchNext()).isTrue();
+        assertThat(get("/refunds/" + third).path("failureCode").stringValue()).isEqualTo("CARD_CLOSED");
+        assertThat(StandIns.REFUNDS).hasSize(3);
+    }
+
+    @Test void upgradeAsksTheBankAboutRefundsGivenUpEarlier() {
+        sql.execute("DROP DATABASE IF EXISTS upgrade"); sql.execute("CREATE DATABASE upgrade");
+        String url = postgres.getJdbcUrl().replace("/" + postgres.getDatabaseName(), "/upgrade");
+        var flyway = org.flywaydb.core.Flyway.configure().dataSource(url, postgres.getUsername(), postgres.getPassword()).schemas("acquiring").defaultSchema("acquiring");
+        flyway.target("2").load().migrate();
+        var old = new org.springframework.jdbc.core.JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(url, postgres.getUsername(), postgres.getPassword()));
+        // Only the refund matters here, not its shop and payment.
+        old.execute("ALTER TABLE acquiring.refunds DROP CONSTRAINT refunds_payment_id_fkey");
+        var ids = new java.util.ArrayList<UUID>();
+        for (var code : List.of("DISPATCH_ATTEMPTS_EXHAUSTED", "CARD_CLOSED")) {
+            var id = old.queryForObject("INSERT INTO acquiring.refunds (payment_id, client_id, amount_minor, currency, state, revision, failure_code, created_at, updated_at) VALUES (?, ?, 1, 'UAH', 'FAILED', 9, ?, now(), now()) RETURNING refund_id",
+                    UUID.class, StandIns.id(), StandIns.id(), code);
+            old.update("INSERT INTO acquiring.tasks (kind, subject_id, state, available_at) VALUES ('REFUND', ?, 'DONE', now())", id);
+            old.update("INSERT INTO acquiring.history (subject_id, revision, state, action, actor, occurred_at) VALUES (?, 5, 'SENDING', 'REFUND_DISPATCH_STARTED', 'job', now())", id);
+            ids.add(id);
+        }
+        flyway.target("latest").load().migrate();
+        assertThat(old.queryForList("SELECT state FROM acquiring.refunds ORDER BY refund_id", String.class)).containsExactly("OUTCOME_UNKNOWN", "FAILED");
+        assertThat(old.queryForList("SELECT subject_id FROM acquiring.tasks WHERE state = 'PENDING' AND submitted", UUID.class)).containsExactly(ids.getFirst());
+    }
+
+    @Test void aSettlementBelongsToOneMerchantEvenWithTheSameClientAndAccount() throws Exception {
+        var first = shop("M-1"); shop("M-2");
+        var payment = sale(first, "A-1", 500);
+        processing().reportRefund(bankRefund(payment, "BANK-1", 50));
+        var detail = SettlementItem.newBuilder().setType(SettlementItemType.SETTLEMENT_ITEM_TYPE_REFUND).setReference("BANK-1").setAmountMinor(50);
+        var report = ReportSettlementRequest.newBuilder().setSettlementId("S-1").setProcessingMerchantId("M-2").setVersion(1)
+                .setSettlementDate("2026-12-23").setCurrency("UAH").setReturnedMinor(50).setNetMinor(-50).addItems(detail).build();
+        processing().reportSettlement(report);
+        var url = "/settlements/" + settlements().get(0).path("id").stringValue();
+        var details = get(url);
+        assertThat(details.path("unknownItems").intValue()).isOne();
+        assertThat(details.path("items").get(0).path("unknown").booleanValue()).isTrue();
+        assertThat(error(send("owner", "GET", url + "?afterItem=-1", null, null))).isEqualTo("400 INVALID_PAGE");
+        assertStatus(Status.Code.FAILED_PRECONDITION, () -> processing().reportSettlement(report.toBuilder().setVersion(2).setProcessingMerchantId("M-1").build()));
+        assertThat(get(url).path("settlement").path("version").longValue()).isOne();
+        processing().reportSettlement(report.toBuilder().setSettlementId("S-2").setProcessingMerchantId("M-1").build());
+        assertThat(get("/settlements/" + settlements().get(0).path("id").stringValue()).path("unknownItems").intValue()).isZero();
+        assertStatus(Status.Code.FAILED_PRECONDITION, () -> processing().reportPayment(paid(payment, 2, 500).clearPaymentId().setProcessingPaymentId("POS-1")
+                .setChannel(Channel.CHANNEL_POS).setTerminalId("T-1").build()));
+    }
+
+    private String queuedRefund(String payment, long amount) throws Exception {
+        var id = refund(payment, amount);
+        StandIns.SIGNING.get(ok(step("/refunds/" + id + "/signing", 1), 200).path("signing").path("requestId").stringValue()).setState("VERIFIED");
+        ok(step("/refunds/" + id + "/submit", 1), 200);
+        return id;
+    }
+    private static ReportRefundRequest bankRefund(String payment, String processingId, long amount) {
+        return ReportRefundRequest.newBuilder().setProcessingRefundId(processingId).setProcessingPaymentId("PP-" + payment).setAmountMinor(amount)
+                .setCurrency("UAH").setOccurredAt(time(NOON)).build();
     }
 
     @Test void settlementsAreComparedWithSalesAndWithTheAccount() throws Exception {

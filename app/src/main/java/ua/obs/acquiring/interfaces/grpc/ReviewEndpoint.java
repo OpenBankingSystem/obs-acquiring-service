@@ -23,8 +23,12 @@ public class ReviewEndpoint extends AcquiringReviewServiceGrpc.AcquiringReviewSe
     }
     @Override public void decideMerchant(DecideMerchantRequest r, StreamObserver<MerchantReview> observer) {
         Calls.respond(observer, () -> view(switch (r.getDecisionCase()) {
-            case APPROVAL -> reviews.approve(Wire.uuid(r.getEmployeeId()), Wire.uuid(r.getMerchantId()), r.getExpectedRevision(),
-                    new ua.obs.acquiring.domain.Tariff(r.getApproval().getTariff().getRateBasisPoints(), r.getApproval().getTariff().getFixedFeeMinor()), r.getApproval().getProcessingMerchantId());
+            case APPROVAL -> {
+                if (!r.getApproval().hasTariff()) throw AcquiringProblem.invalid("TARIFF_REQUIRED");
+                var tariff = r.getApproval().getTariff();
+                yield reviews.approve(Wire.uuid(r.getEmployeeId()), Wire.uuid(r.getMerchantId()), r.getExpectedRevision(),
+                        new ua.obs.acquiring.domain.Tariff(tariff.getRateBasisPoints(), tariff.getFixedFeeMinor()), r.getApproval().getProcessingMerchantId());
+            }
             case REJECTION -> reviews.reject(Wire.uuid(r.getEmployeeId()), Wire.uuid(r.getMerchantId()), r.getExpectedRevision(), r.getRejection().getCode());
             case DECISION_NOT_SET -> throw AcquiringProblem.invalid("DECISION_REQUIRED");
         }));

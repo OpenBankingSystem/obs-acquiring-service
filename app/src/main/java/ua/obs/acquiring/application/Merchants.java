@@ -53,10 +53,7 @@ public class Merchants {
     public Merchant ready(Actor actor, String key, UUID id, long revision) {
         return find(actor, requests.run(actor, key, Action.MERCHANT_READY, id, revision, () -> account(actor, find(actor, id).terms()), account -> {
             var merchant = locked(actor, id, revision);
-            var content = new LinkedHashMap<String, Object>();
-            content.put("schema", "obs-acquiring-merchant-v1"); content.put("merchantId", id); content.put("companyName", account.companyName());
-            content.put("settlementIban", account.iban()); content.put("terms", merchant.terms());
-            var bytes = json.bytes(content);
+            var bytes = applicationContent(merchant, account);
             return changed(actor, Action.MERCHANT_READY, merchant.ready(account.iban(), bytes, Hashes.sha256(bytes), requests.now()));
         }));
     }
@@ -77,7 +74,9 @@ public class Merchants {
             var merchant = current(actor, id, revision);
             merchant.require(MerchantState.READY);
             if (merchant.signing() == null) throw AcquiringProblem.conflict("SIGNATURE_REQUIRED");
-            if (!account(actor, merchant.terms()).iban().equals(merchant.iban())) throw AcquiringProblem.conflict("SIGNED_CONDITIONS_CHANGED");
+            var account = account(actor, merchant.terms());
+            if (!account.iban().equals(merchant.iban()) || !Arrays.equals(applicationContent(merchant, account), merchant.content()))
+                throw AcquiringProblem.conflict("SIGNED_CONDITIONS_CHANGED");
             return signing.evidence(merchant.document());
         }, evidence -> {
             var merchant = locked(actor, id, revision);
@@ -146,6 +145,12 @@ public class Merchants {
     static AcquiringAudit.Subject subject(Merchant merchant) { return new AcquiringAudit.Subject(SignedDocument.MERCHANT, merchant.id(), merchant.clientId(), merchant.revision()); }
 
     private static MerchantTerms checked(MerchantTerms terms) { if (terms == null) throw AcquiringProblem.invalid("INVALID_MERCHANT"); return terms.checked(); }
+    private byte[] applicationContent(Merchant merchant, SettlementAccount account) {
+        var content = new LinkedHashMap<String, Object>();
+        content.put("schema", "obs-acquiring-merchant-v1"); content.put("merchantId", merchant.id()); content.put("companyName", account.companyName());
+        content.put("settlementIban", account.iban()); content.put("terms", merchant.terms());
+        return json.bytes(content);
+    }
     private SettlementAccount account(Actor actor, MerchantTerms terms) {
         var account = accounts.read(actor, terms.settlementAccountId());
         if (!account.active()) throw AcquiringProblem.unprocessable("ACCOUNT_NOT_ACTIVE");

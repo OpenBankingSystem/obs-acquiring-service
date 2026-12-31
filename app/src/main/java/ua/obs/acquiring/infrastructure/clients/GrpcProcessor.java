@@ -77,17 +77,37 @@ class GrpcProcessor implements Processor, DisposableBean {
                 .setSignedBody(ByteString.copyFrom(approval.signedContent())).setApprovedAt(timestamp(approval.approvedAt())));
         try {
             var response = client().submitRefund(request.build()); var id = response.getProcessingRefundId();
-            if (response.getAccepted()) return response.getRetryable() || !Texts.token(id, 128) ? BankReply.unknown("INVALID_PROCESSING_RESPONSE") : BankReply.accepted(id);
+            if (response.getAccepted()) return response.getRetryable() || !response.getCode().isEmpty() || !token(id) ? BankReply.unknown("INVALID_PROCESSING_RESPONSE") : BankReply.accepted(id);
             // An empty answer must never end a refund.
             if (!id.isEmpty() || !response.getRetryable() && response.getCode().isBlank()) return BankReply.unknown("INVALID_PROCESSING_RESPONSE");
             if (response.getRetryable()) return BankReply.unknown("PROCESSING_NOT_READY");
-            return BankReply.refused(Texts.code(response.getCode()) ? response.getCode() : "PROCESSING_REJECTED");
+            if (!Texts.code(response.getCode()) || Refund.ATTEMPTS_EXHAUSTED.equals(response.getCode()))
+                return BankReply.unknown("INVALID_PROCESSING_RESPONSE");
+            return BankReply.refused(response.getCode());
         } catch (StatusRuntimeException error) {
             return switch (error.getStatus().getCode()) {
                 case INVALID_ARGUMENT, FAILED_PRECONDITION, OUT_OF_RANGE -> BankReply.refused("PROCESSING_REJECTED");
                 // A lost connection or a deadline never proves that the money was not returned.
                 default -> BankReply.unknown("PROCESSING_UNAVAILABLE");
             };
+        }
+    }
+    @Override public BankReply lookup(Refund refund, Payment payment, Merchant merchant) {
+        var request = LookupRefundRequest.newBuilder().setRefundId(refund.id().toString()).setProcessingMerchantId(merchant.processingMerchantId()).setProcessingPaymentId(payment.processingPaymentId())
+                .setContentHash(refund.hash()).build();
+        try {
+            var response = client().lookupRefund(request); var id = response.getProcessingRefundId();
+            if (!response.getRefundId().equals(request.getRefundId()) || !response.getContentHash().equals(request.getContentHash())) return BankReply.unknown("INVALID_PROCESSING_RESPONSE");
+            if (response.getStatus() == RefundLookupStatus.REFUND_LOOKUP_STATUS_ACCEPTED) return token(id) ? BankReply.accepted(id) : BankReply.unknown("INVALID_PROCESSING_RESPONSE");
+            if (!id.isEmpty()) return BankReply.unknown("INVALID_PROCESSING_RESPONSE");
+            return switch (response.getStatus()) {
+                case REFUND_LOOKUP_STATUS_NOT_ACCEPTED -> BankReply.notAccepted();
+                case REFUND_LOOKUP_STATUS_REJECTED -> BankReply.refused(Texts.code(response.getCode()) && !Refund.ATTEMPTS_EXHAUSTED.equals(response.getCode()) ? response.getCode() : "PROCESSING_REJECTED");
+                default -> BankReply.unknown("PROCESSING_OUTCOME_UNKNOWN");
+            };
+        } catch (StatusRuntimeException error) {
+            // Even NOT_FOUND proves nothing: a delayed submission may still arrive.
+            return BankReply.unknown("PROCESSING_UNAVAILABLE");
         }
     }
     private AcquiringProcessorGrpc.AcquiringProcessorBlockingStub client() { return AcquiringProcessorGrpc.newBlockingStub(channel).withDeadlineAfter(deadlineMs, TimeUnit.MILLISECONDS); }

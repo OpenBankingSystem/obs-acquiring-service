@@ -38,10 +38,19 @@ public class OnlinePayments {
         if (merchant.state() != MerchantState.ACTIVE) throw AcquiringProblem.forbidden("MERCHANT_NOT_ACTIVE");
         if (!processor.configured()) throw AcquiringProblem.unavailable("PROCESSING_NOT_CONFIGURED");
         var fingerprint = Hashes.sha256(json.bytes(order)); var now = now();
-        var payment = tx.execute(status -> payments.insert(new Payment(null, merchant.id(), merchant.clientId(), Channel.ONLINE, order.orderId(), fingerprint, order.amountMinor(), order.currency(), order.description(),
-                order.returnUrl(), null, null, null, PaymentState.CREATED, 0, null, null, 0, now, now.plus(Duration.ofMinutes(order.expiresInMinutes())), null)).orElseGet(() -> payments.byOrder(merchant.id(), order.orderId()).orElseThrow()));
+        var payment = tx.execute(status -> {
+            // Authentication can precede a concurrent suspension. Order creation and suspension share this lock.
+            var current = merchants.lock(merchant.clientId(), merchant.id()).orElseThrow(OnlinePayments::unauthenticated);
+            if (!current.online() || current.state() != MerchantState.ACTIVE) throw AcquiringProblem.forbidden("MERCHANT_NOT_ACTIVE");
+            return payments.insert(new Payment(null, current.id(), current.clientId(), Channel.ONLINE, order.orderId(), fingerprint, order.amountMinor(), order.currency(), order.description(),
+                    order.returnUrl(), null, null, null, PaymentState.CREATED, 0, null, null, 0, now, now.plus(Duration.ofMinutes(order.expiresInMinutes())), null, null))
+                    .orElseGet(() -> payments.byOrder(current.id(), order.orderId()).orElseThrow());
+        });
         if (!payment.fingerprint().equals(fingerprint)) throw AcquiringProblem.conflict("ORDER_ID_USED");
-        if (payment.checkoutUrl() != null || order.savedCardId() != null && payment.processingPaymentId() != null || payment.state() != PaymentState.CREATED) return payment;
+        // A decline can reach us before a lost OpenCheckout reply. Recover the same page until expiry.
+        boolean recoverPage = order.savedCardId() == null && payment.state() == PaymentState.DECLINED;
+        if (payment.checkoutUrl() != null || order.savedCardId() != null && payment.processingPaymentId() != null
+                || payment.state() != PaymentState.CREATED && !recoverPage || !now.isBefore(payment.expiresAt())) return payment;
         // If this answer is lost, the shop repeats the order and the processing returns the same page.
         var checkout = processor.open(merchant, payment, order);
         return tx.execute(status -> {
@@ -49,7 +58,7 @@ public class OnlinePayments {
             if (current.checkoutUrl() != null) return current;
             if (current.processingPaymentId() != null && !current.processingPaymentId().equals(checkout.processingPaymentId())) throw AcquiringProblem.unavailable("INVALID_PROCESSING_RESPONSE");
             var opened = new Payment(current.id(), current.merchantId(), current.clientId(), current.channel(), current.orderId(), current.fingerprint(), current.amountMinor(), current.currency(), current.description(),
-                    current.returnUrl(), checkout.url(), checkout.processingPaymentId(), null, current.state(), current.version(), current.card(), current.declineCode(), current.refundedMinor(), current.createdAt(), current.expiresAt(), current.paidAt());
+                    current.returnUrl(), checkout.url(), checkout.processingPaymentId(), current.terminalId(), current.state(), current.version(), current.card(), current.declineCode(), current.refundedMinor(), current.createdAt(), current.expiresAt(), current.paidAt(), current.reportFingerprint());
             payments.update(opened);
             return opened;
         });
@@ -72,7 +81,8 @@ public class OnlinePayments {
             var now = now(); var due = payments.lockExpired(now.minus(GRACE), 100);
             for (var payment : due) {
                 var expired = new Payment(payment.id(), payment.merchantId(), payment.clientId(), payment.channel(), payment.orderId(), payment.fingerprint(), payment.amountMinor(), payment.currency(), payment.description(),
-                        payment.returnUrl(), payment.checkoutUrl(), payment.processingPaymentId(), null, PaymentState.EXPIRED, payment.version(), payment.card(), payment.declineCode(), 0, payment.createdAt(), payment.expiresAt(), null);
+                        payment.returnUrl(), payment.checkoutUrl(), payment.processingPaymentId(), payment.terminalId(), PaymentState.EXPIRED, payment.version(), payment.card(), payment.declineCode(),
+                        payment.refundedMinor(), payment.createdAt(), payment.expiresAt(), null, payment.reportFingerprint());
                 payments.update(expired);
                 events.payment("PAYMENT_EXPIRED", expired, null, now);
             }

@@ -18,7 +18,7 @@ public record Settlement(UUID id, String bankSettlementId, UUID merchantId, UUID
 
     public static List<String> discrepancies(long gross, long returned, long fee, long withheld, long net, List<Item> items) {
         var found = new ArrayList<String>();
-        if (!sum(gross, -returned, -fee, -withheld).equals(BigInteger.valueOf(net))) found.add("NET_AMOUNT");
+        if (!BigInteger.valueOf(gross).equals(sum(net, returned, fee, withheld))) found.add("NET_AMOUNT");
         if (!of(items, true).equals(BigInteger.valueOf(gross))) found.add("GROSS_AMOUNT");
         if (!of(items, false).equals(BigInteger.valueOf(returned))) found.add("RETURNED_AMOUNT");
         if (!items.stream().map(item -> BigInteger.valueOf(item.feeMinor())).reduce(BigInteger.ZERO, BigInteger::add).equals(BigInteger.valueOf(fee))) found.add("FEE_AMOUNT");

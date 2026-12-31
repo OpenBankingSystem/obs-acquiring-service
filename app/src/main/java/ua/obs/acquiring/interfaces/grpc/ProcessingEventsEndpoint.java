@@ -29,7 +29,7 @@ public class ProcessingEventsEndpoint extends AcquiringEventServiceGrpc.Acquirin
     @Override public void reportRefund(ReportRefundRequest r, StreamObserver<ReportRefundResponse> observer) {
         Calls.respond(observer, () -> ReportRefundResponse.newBuilder().setRefundId(reports.refund(WorkloadAuthorizationInterceptor.CALLER.get(), new ProcessingReports.RefundReport(r.getProcessingRefundId(),
                 r.hasRefundId() ? Wire.uuid(r.getRefundId()) : null, r.getProcessingPaymentId(), r.getAmountMinor(), r.getCurrency(), r.getRejectionCode().isEmpty() ? null : r.getRejectionCode(),
-                Wire.instant(r.hasOccurredAt(), r.getOccurredAt()))).id().toString()).build());
+                Wire.instant(r.hasOccurredAt(), r.getOccurredAt()), r.hasContentHash() ? r.getContentHash() : null)).id().toString()).build());
     }
     private enum State { ACTIVE, BLOCKED, REMOVED }
     @Override public void reportTerminal(ReportTerminalRequest r, StreamObserver<ReportTerminalResponse> observer) {

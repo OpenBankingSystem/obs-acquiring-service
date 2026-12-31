@@ -1,6 +1,7 @@
 package ua.obs.acquiring.application;
 
 import java.util.*;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -51,8 +52,7 @@ public class Refunds {
         }, nothing -> {
             var payment = store.lock(paymentId).filter(found -> found.clientId().equals(actor.clientId())).orElseThrow(() -> AcquiringProblem.notFound("PAYMENT_NOT_FOUND"));
             if (payment.state() != PaymentState.PAID) throw AcquiringProblem.conflict("PAYMENT_NOT_REFUNDABLE");
-            long reserved = store.refunds(paymentId).stream().filter(Refund::reserves).mapToLong(Refund::amountMinor).sum();
-            if (amountMinor > payment.amountMinor() - reserved) throw AcquiringProblem.unprocessable("REFUND_EXCEEDS_PAYMENT");
+            if (!withinPayment(payment, amountMinor)) throw AcquiringProblem.unprocessable("REFUND_EXCEEDS_PAYMENT");
             var merchant = merchants.find(actor.clientId(), payment.merchantId()).orElseThrow(); var now = requests.now(); var nonce = UUID.randomUUID();
             var content = new LinkedHashMap<String, Object>();
             // The database gives the ID, so the reference makes equal refunds different documents.
@@ -80,19 +80,23 @@ public class Refunds {
             return signing.evidence(refund.document());
         }, evidence -> {
             var refund = locked(actor, id, revision);
-            // A payment reversed meanwhile must not be returned a second time.
-            if (store.lock(refund.paymentId()).orElseThrow().state() != PaymentState.PAID) throw AcquiringProblem.conflict("PAYMENT_NOT_REFUNDABLE");
+            requireRefundable(refund);
             merchants.saveEvidence(id, evidence);
             var queued = refund.authorize(evidence.requestId(), requests.now()).queue(requests.now());
             tasks.add(Tasks.Kind.REFUND, id, null, requests.now());
             return changed(actor, Action.REFUND_SUBMITTED, queued);
         }));
     }
-    /** Repeats a refund whose fate is unknown; the same refund ID protects the shop from paying twice. */
+    /** Asks the bank again about an unknown outcome, or sends once more what the bank proved it never took. The refund ID stays the same. */
     public Refund retry(Actor actor, String key, UUID id, long revision) {
         return find(actor, requests.run(actor, key, Action.REFUND_RETRIED, id, revision, () -> null, nothing -> {
+            // Another company's refund must not be locked. The job locks in the same order.
+            store.findRefund(actor.clientId(), id).orElseThrow(Refunds::notFound); tasks.lockSubmitted(Tasks.Kind.REFUND, id);
             var refund = locked(actor, id, revision);
             if (!refund.retryable()) throw AcquiringProblem.conflict("REFUND_NOT_RETRYABLE");
+            // Asking about an unknown outcome is always allowed; before anything is sent the payment is checked again.
+            if (refund.state() != RefundState.OUTCOME_UNKNOWN) requireRefundable(refund);
+            tasks.finish(Tasks.Kind.REFUND, id);
             tasks.add(Tasks.Kind.REFUND, id, null, requests.now());
             return changed(actor, Action.REFUND_RETRIED, refund.queue(requests.now()));
         }));
@@ -101,7 +105,10 @@ public class Refunds {
         return find(actor, requests.run(actor, key, Action.REFUND_CANCELLED, id, revision, () -> null, nothing -> changed(actor, Action.REFUND_CANCELLED, locked(actor, id, revision).cancel(requests.now()))));
     }
 
-    /** Sends one refund: a short transaction before and after the call, none during it. False when nothing was due. */
+    /**
+     * Sends one refund: a short transaction before and after every call, none during it. When an answer is lost, the bank is asked what became of
+     * the refund, and only its proof of non-acceptance permits another submission. False when nothing was due.
+     */
     public boolean dispatchNext() {
         if (!processor.configured()) return false;
         var worked = new boolean[1];
@@ -110,40 +117,89 @@ public class Refunds {
             if (lease == null) return null;
             worked[0] = true;
             var refund = lockBoth(lease.subjectId());
-            if (refund.state() != RefundState.QUEUED && refund.state() != RefundState.SENDING) { tasks.done(lease); return null; }
-            var sending = refund.sending(requests.now());
-            if (lease.attempt() > settings.dispatchAttempts()) {
-                // Every earlier attempt ended with a crash or a lost lease.
-                system(sending.fail(Refund.ATTEMPTS_EXHAUSTED, requests.now()), "REFUND_DISPATCH_FAILED", Refund.ATTEMPTS_EXHAUSTED);
-                tasks.done(lease);
-                return null;
-            }
-            system(sending, "REFUND_DISPATCH_STARTED", null);
+            // The state and the revision the client sees change only when the bank answers.
+            boolean asking = refund.state() == RefundState.OUTCOME_UNKNOWN;
+            if (!asking && refund.state() != RefundState.QUEUED && refund.state() != RefundState.SENDING) { tasks.done(lease); return null; }
+            var sending = asking ? refund : refund.sending(requests.now());
+            if (!asking) system(sending, "REFUND_DISPATCH_STARTED", null);
             var payment = store.find(sending.clientId(), sending.paymentId()).orElseThrow();
             return new Claimed(lease, sending, payment, merchants.find(sending.clientId(), payment.merchantId()).orElseThrow(), merchants.evidence(sending.id()));
         });
         if (claimed == null) return worked[0];
-        BankReply reply;
-        try { reply = processor.refund(claimed.refund(), claimed.payment(), claimed.merchant(), claimed.evidence()); }
-        catch (RuntimeException failure) {
-            LOG.warn("Refund {} could not be sent: {}", claimed.refund().id(), failure.getClass().getName());
-            reply = BankReply.unknown("PROCESSING_UNAVAILABLE");
+        // A lookup never sends anything, so the bank is asked even when nothing may be sent any more.
+        var known = claimed.lease().submitted() ? ask(claimed, () -> processor.lookup(claimed.refund(), claimed.payment(), claimed.merchant())) : BankReply.notAccepted();
+        // After the last attempt the company decides whether it still wants the refund.
+        boolean mayRepeat = claimed.refund().state() == RefundState.SENDING && claimed.lease().attempt() <= settings.dispatchAttempts();
+        if (known.outcome() != BankReply.Outcome.NOT_ACCEPTED || !mayRepeat) {
+            tx.executeWithoutResult(status -> complete(claimed, known));
+            return true;
         }
-        var answer = reply;
+        if (!Boolean.TRUE.equals(tx.execute(status -> start(claimed)))) return true;
+        var answer = ask(claimed, () -> processor.refund(claimed.refund(), claimed.payment(), claimed.merchant(), claimed.evidence()));
         tx.executeWithoutResult(status -> complete(claimed, answer));
         return true;
     }
+    private BankReply ask(Claimed claimed, Supplier<BankReply> call) {
+        try { return call.get(); }
+        catch (RuntimeException failure) {
+            LOG.warn("Bank call failed for refund {}: {}", claimed.refund().id(), failure.getClass().getName());
+            return BankReply.unknown("PROCESSING_UNAVAILABLE");
+        }
+    }
+    /** The bank certainly does not have the refund here, so a refund that no longer fits the payment ends and frees its amount. */
+    private boolean start(Claimed claimed) {
+        var lease = claimed.lease(); var now = requests.now();
+        if (!tasks.startSubmission(lease, now, now.plus(settings.dispatchLease()))) return false;
+        var refund = lockBoth(claimed.refund().id());
+        if (refund.state() != RefundState.SENDING) { tasks.done(lease); return false; }
+        var reason = notRefundable(refund);
+        if (reason == null) return true;
+        system(refund.fail(reason, now), "REFUND_DISPATCH_FAILED", reason); tasks.done(lease);
+        return false;
+    }
+    /** A reversal or an independent bank or terminal refund can arrive after queueing. */
+    private String notRefundable(Refund refund) {
+        var payment = store.find(refund.clientId(), refund.paymentId()).orElseThrow();
+        return payment.state() != PaymentState.PAID ? "PAYMENT_NOT_REFUNDABLE" : withinPayment(payment, 0) ? null : "REFUND_EXCEEDS_PAYMENT";
+    }
+    /** Under the payment lock. An existing refund is already included in the reserved amount. */
+    private void requireRefundable(Refund refund) {
+        var payment = store.find(refund.clientId(), refund.paymentId()).orElseThrow();
+        if (payment.state() != PaymentState.PAID) throw AcquiringProblem.conflict("PAYMENT_NOT_REFUNDABLE");
+        if (!withinPayment(payment, 0)) throw AcquiringProblem.unprocessable("REFUND_EXCEEDS_PAYMENT");
+    }
+    private boolean withinPayment(Payment payment, long additional) {
+        long remaining = payment.amountMinor();
+        for (var refund : store.refunds(payment.id())) if (refund.reserves()) {
+            if (refund.amountMinor() > remaining) return false;
+            remaining -= refund.amountMinor();
+        }
+        return additional <= remaining;
+    }
+
     private void complete(Claimed claimed, BankReply reply) {
         var lease = claimed.lease(); var now = requests.now();
         if (!tasks.holds(lease, now)) return;
         var refund = lockBoth(claimed.refund().id());
-        if (refund.state() != RefundState.SENDING) return;
+        if (refund.state() != RefundState.SENDING && refund.state() != RefundState.OUTCOME_UNKNOWN) return;
         switch (reply.outcome()) {
             case ACCEPTED -> { system(refund.accepted(reply.bankId(), now), "REFUND_ACCEPTED", null); tasks.done(lease); }
             case REFUSED -> { system(refund.fail(reply.code(), now), "REFUND_DISPATCH_FAILED", reply.code()); tasks.done(lease); }
+            case NOT_ACCEPTED -> {
+                // A repeat that could never succeed must not keep the amount reserved.
+                var reason = notRefundable(refund); var code = reason == null ? Refund.ATTEMPTS_EXHAUSTED : reason;
+                system(refund.fail(code, now), "REFUND_DISPATCH_FAILED", code); tasks.done(lease);
+            }
             case UNKNOWN -> {
-                if (lease.attempt() >= settings.dispatchAttempts()) { system(refund.fail(Refund.ATTEMPTS_EXHAUSTED, now), "REFUND_DISPATCH_FAILED", reply.code()); tasks.done(lease); }
-                else { system(refund.requeue(now), "REFUND_DISPATCH_POSTPONED", reply.code()); tasks.retryAt(lease, now.plus(settings.delay(lease.attempt()))); }
+                if (refund.state() == RefundState.SENDING && lease.attempt() < settings.dispatchAttempts()) {
+                    system(refund.requeue(now), "REFUND_DISPATCH_POSTPONED", reply.code()); tasks.retryAt(lease, now.plus(settings.delay(lease.attempt())));
+                    return;
+                }
+                if (refund.state() == RefundState.SENDING) {
+                    system(refund.unknown(now), "REFUND_DISPATCH_UNKNOWN", reply.code());
+                    LOG.warn("Bank outcome of refund {} is unknown; lookups continue and the bank should be asked", refund.id());
+                }
+                tasks.retryAt(lease, now.plus(settings.reconcileDelay()));
             }
         }
     }

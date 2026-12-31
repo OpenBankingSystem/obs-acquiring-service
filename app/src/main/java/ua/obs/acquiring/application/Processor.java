@@ -14,4 +14,6 @@ public interface Processor {
     List<SavedCard> cards(Merchant merchant, String customerId);
     void deleteCard(Merchant merchant, String customerId, UUID cardId);
     BankReply refund(Refund refund, Payment payment, Merchant merchant, SigningEvidence evidence);
+    /** What became of an earlier refund() call. Never sends anything. */
+    BankReply lookup(Refund refund, Payment payment, Merchant merchant);
 }

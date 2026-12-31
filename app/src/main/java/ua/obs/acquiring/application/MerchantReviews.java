@@ -24,7 +24,7 @@ public class MerchantReviews {
         return store.byState(state, after, limit);
     }
     public Merchant approve(UUID employee, UUID id, long revision, Tariff tariff, String processingMerchantId) {
-        if (!Texts.token(processingMerchantId, 64)) throw AcquiringProblem.invalid("INVALID_PROCESSING_MERCHANT_ID");
+        if (!Texts.token(processingMerchantId, 64) || Texts.cardNumber(processingMerchantId)) throw AcquiringProblem.invalid("INVALID_PROCESSING_MERCHANT_ID");
         return change(employee, id, revision, "MERCHANT_APPROVED", null, merchant -> merchant.approve(tariff, processingMerchantId, clock.instant().truncatedTo(ChronoUnit.MICROS)));
     }
     public Merchant reject(UUID employee, UUID id, long revision, String code) {

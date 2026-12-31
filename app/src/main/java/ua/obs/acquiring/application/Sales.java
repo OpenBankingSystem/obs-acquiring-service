@@ -56,6 +56,7 @@ public class Sales {
     }
     public SettlementDetails settlement(Actor actor, UUID id, int after, int size) {
         read(actor, id); page(size);
+        if (after < 0) throw AcquiringProblem.invalid("INVALID_PAGE");
         return tx.execute(status -> {
             var settlement = settlements.find(actor.clientId(), id, today()).orElseThrow(() -> AcquiringProblem.notFound("SETTLEMENT_NOT_FOUND"));
             var items = settlements.items(id, after, size + 1);
